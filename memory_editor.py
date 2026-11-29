@@ -174,7 +174,7 @@ class MemoryEditorApp:
         ttk.Label(container, text="Linux 进程内存编辑器", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             container,
-            text="选择进程和可写映射后自动扫描；单选或用 Ctrl/Shift 多选地址即可批量修改，无需手工输入地址。",
+            text="选择进程和可写映射后自动扫描；为各地址分别设置目标值，再统一执行批量修改。",
             style="Sub.TLabel",
         ).pack(anchor="w", pady=(5, 16))
 
@@ -238,17 +238,19 @@ class MemoryEditorApp:
         address_frame.pack(fill="both", expand=True)
         self.address_tree = ttk.Treeview(
             address_frame,
-            columns=("address", "value", "bytes"),
+            columns=("address", "value", "target", "bytes"),
             show="headings",
             height=5,
             selectmode="extended",
         )
         self.address_tree.heading("address", text="扫描到的地址（Ctrl/Shift 多选）")
         self.address_tree.heading("value", text="Int32 当前值")
+        self.address_tree.heading("target", text="目标值（待写入）")
         self.address_tree.heading("bytes", text="原始字节（小端序）")
-        self.address_tree.column("address", width=330, anchor="center")
-        self.address_tree.column("value", width=280, anchor="center")
-        self.address_tree.column("bytes", width=280, anchor="center")
+        self.address_tree.column("address", width=300, anchor="center")
+        self.address_tree.column("value", width=180, anchor="center")
+        self.address_tree.column("target", width=180, anchor="center")
+        self.address_tree.column("bytes", width=220, anchor="center")
         address_scrollbar = ttk.Scrollbar(address_frame, orient="vertical", command=self.address_tree.yview)
         self.address_tree.configure(yscrollcommand=address_scrollbar.set)
         self.address_tree.pack(side="left", fill="both", expand=True)
@@ -262,19 +264,22 @@ class MemoryEditorApp:
 
         editor = ttk.Frame(container)
         editor.pack(fill="x")
-        ttk.Label(editor, text="新数值").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        ttk.Label(editor, text="目标值").grid(row=0, column=0, sticky="w", padx=(0, 10))
         self.value_var = tk.StringVar()
         value_entry = ttk.Entry(editor, textvariable=self.value_var, font=("Monospace", 12))
         value_entry.grid(row=0, column=1, sticky="ew")
-        value_entry.bind("<Return>", lambda _event: self.write_selected())
-        ttk.Button(editor, text="批量修改选中", style="Write.TButton", command=self.write_selected).grid(
+        value_entry.bind("<Return>", lambda _event: self.set_targets())
+        ttk.Button(editor, text="设置目标值", style="Reset.TButton", command=self.set_targets).grid(
             row=0, column=2, padx=(10, 8)
         )
-        ttk.Button(editor, text="一键清零", style="Zero.TButton", command=self.zero_selected).grid(
+        ttk.Button(editor, text="执行批量修改", style="Write.TButton", command=self.write_selected).grid(
             row=0, column=3, padx=(0, 8)
         )
+        ttk.Button(editor, text="一键清零", style="Zero.TButton", command=self.zero_selected).grid(
+            row=0, column=4, padx=(0, 8)
+        )
         ttk.Button(editor, text="刷新值", style="Reset.TButton", command=self.refresh_selected).grid(
-            row=0, column=4
+            row=0, column=5
         )
         editor.columnconfigure(1, weight=1)
 
@@ -474,7 +479,7 @@ class MemoryEditorApp:
                         row_id = f"{address:X}"
                         if not self.address_tree.exists(row_id):
                             self.address_tree.insert(
-                                "", "end", iid=row_id, values=(f"0x{address:X}", value, byte_text)
+                                "", "end", iid=row_id, values=(f"0x{address:X}", value, "", byte_text)
                             )
                 elif event_type == "progress":
                     scanned, total, found = data
@@ -487,7 +492,7 @@ class MemoryEditorApp:
                     self.scan_progress["value"] = 1000
                     suffix = f"；仅显示前 {displayed} 个" if found > displayed else ""
                     self.scan_summary_var.set(f"扫描完成：发现 {found} 个非零 Int32{suffix}")
-                    self.status_var.set("扫描完成。点击或用 Ctrl/Shift 多选地址后即可批量修改或清零。")
+                    self.status_var.set("扫描完成。为选中地址设置目标值后，可执行批量修改或一键清零。")
                 elif event_type == "error":
                     self.scan_summary_var.set("扫描失败")
                     self.show_error(data[0])
@@ -500,21 +505,19 @@ class MemoryEditorApp:
             return
         try:
             addresses = self.selected_addresses()
-            values = {
-                self.address_tree.item(f"{address:X}", "values")[1]
-                for address in addresses
-            }
+            rows = [self.address_tree.item(f"{address:X}", "values") for address in addresses]
+            values = {row[2] or row[1] for row in rows}
             if len(values) == 1:
                 self.value_var.set(str(values.pop()))
             else:
                 self.value_var.set("")
             if len(addresses) == 1:
                 self.selected_var.set(f"选中地址：0x{addresses[0]:X}")
-                self.result_var.set(f"已选择 0x{addresses[0]:X}，可直接修改或清零。")
+                self.result_var.set("输入目标值并点击“设置目标值”，再点击“执行批量修改”。")
             else:
                 self.selected_var.set(f"已选择 {len(addresses)} 个地址（批量模式）")
                 self.result_var.set(
-                    f"批量模式：输入一个新数值即可统一写入 {len(addresses)} 个地址，或将它们全部清零。"
+                    f"已为 {len(addresses)} 个地址建立批量选择；可逐组设置不同目标值，最后统一执行。"
                 )
         except (OSError, ValueError) as error:
             self.show_error(error)
@@ -523,18 +526,42 @@ class MemoryEditorApp:
         byte_text = " ".join(f"{byte:02X}" for byte in raw)
         row_id = f"{address:X}"
         if self.address_tree.exists(row_id):
-            self.address_tree.item(row_id, values=(f"0x{address:X}", value, byte_text))
+            target = self.address_tree.set(row_id, "target")
+            self.address_tree.item(row_id, values=(f"0x{address:X}", value, target, byte_text))
         return byte_text
 
-    def batch_update(self, new_value=None):
+    def set_targets(self):
+        try:
+            addresses = self.selected_addresses()
+            try:
+                value = int(self.value_var.get().strip(), 0)
+            except ValueError as error:
+                raise ValueError("请输入十进制整数，或带 0x 前缀的十六进制 Int32。") from error
+            if not -(2**31) <= value < 2**31:
+                raise ValueError("数值必须位于 Int32 范围内。")
+            for address in addresses:
+                self.address_tree.set(f"{address:X}", "target", str(value))
+            preview = "，".join(f"0x{address:X} → {value}" for address in addresses[:4])
+            if len(addresses) > 4:
+                preview += f"，另 {len(addresses) - 4} 个地址"
+            self.result_var.set(f"目标值已保存（尚未写入）：{preview}。")
+            self.status_var.set("批量计划已更新；点击“执行批量修改”后才会实际写入。")
+        except (OSError, ValueError) as error:
+            self.show_error(error)
+
+    def batch_update(self, write_targets=False):
         pid = self.selected_pid()
         addresses = self.selected_addresses()
         successes = []
         failures = []
         for address in addresses:
             try:
-                if new_value is not None:
-                    self.memory.write_int32(pid, address, new_value)
+                if write_targets:
+                    row_id = f"{address:X}"
+                    target = self.address_tree.set(row_id, "target")
+                    if not target:
+                        raise ValueError("未设置目标值")
+                    self.memory.write_int32(pid, address, int(target, 0))
                 raw = self.memory.read(pid, address, 4)
                 actual = struct.unpack("<i", raw)[0]
                 byte_text = self.update_address_row(address, actual, raw)
@@ -579,23 +606,19 @@ class MemoryEditorApp:
 
     def write_selected(self):
         try:
-            try:
-                value = int(self.value_var.get().strip(), 0)
-            except ValueError as error:
-                raise ValueError("请输入十进制整数，或带 0x 前缀的十六进制 Int32。") from error
-            if not -(2**31) <= value < 2**31:
-                raise ValueError("数值必须位于 Int32 范围内。")
-            result = self.batch_update(value)
-            self.report_batch(f"批量写入 {value}", *result)
+            result = self.batch_update(write_targets=True)
+            self.report_batch("按目标值批量写入", *result)
         except (OSError, ValueError) as error:
             self.show_error(error)
 
     def zero_selected(self):
         try:
-            self.selected_addresses()
+            addresses = self.selected_addresses()
         except ValueError as error:
             self.show_error(error)
             return
+        for address in addresses:
+            self.address_tree.set(f"{address:X}", "target", "0")
         self.value_var.set("0")
         self.write_selected()
 
