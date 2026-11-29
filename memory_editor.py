@@ -174,7 +174,7 @@ class MemoryEditorApp:
         ttk.Label(container, text="Linux 进程内存编辑器", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             container,
-            text="选择进程和可写映射后自动扫描；点击扫描结果中的地址即可修改，无需手工输入 PID 或地址。",
+            text="选择进程和可写映射后自动扫描；单选或用 Ctrl/Shift 多选地址即可批量修改，无需手工输入地址。",
             style="Sub.TLabel",
         ).pack(anchor="w", pady=(5, 16))
 
@@ -241,9 +241,9 @@ class MemoryEditorApp:
             columns=("address", "value", "bytes"),
             show="headings",
             height=5,
-            selectmode="browse",
+            selectmode="extended",
         )
-        self.address_tree.heading("address", text="扫描到的地址（点击选择）")
+        self.address_tree.heading("address", text="扫描到的地址（Ctrl/Shift 多选）")
         self.address_tree.heading("value", text="Int32 当前值")
         self.address_tree.heading("bytes", text="原始字节（小端序）")
         self.address_tree.column("address", width=330, anchor="center")
@@ -267,7 +267,7 @@ class MemoryEditorApp:
         value_entry = ttk.Entry(editor, textvariable=self.value_var, font=("Monospace", 12))
         value_entry.grid(row=0, column=1, sticky="ew")
         value_entry.bind("<Return>", lambda _event: self.write_selected())
-        ttk.Button(editor, text="修改选中地址", style="Write.TButton", command=self.write_selected).grid(
+        ttk.Button(editor, text="批量修改选中", style="Write.TButton", command=self.write_selected).grid(
             row=0, column=2, padx=(10, 8)
         )
         ttk.Button(editor, text="一键清零", style="Zero.TButton", command=self.zero_selected).grid(
@@ -286,7 +286,7 @@ class MemoryEditorApp:
         ttk.Label(container, textvariable=self.status_var, style="Sub.TLabel", wraplength=1020).pack(anchor="w")
         ttk.Label(
             container,
-            text="一键清零只把选中地址的 4 字节设为零，不会清空整个映射。错误写入仍可能使目标进程崩溃。",
+            text="一键清零把每个选中地址的 4 字节设为零，不会清空整个映射。错误写入仍可能使目标进程崩溃。",
             style="Sub.TLabel",
         ).pack(anchor="w", pady=(6, 0))
 
@@ -370,11 +370,11 @@ class MemoryEditorApp:
             raise ValueError("请先在列表中选择一个目标进程。")
         return int(selected[0])
 
-    def selected_address(self):
+    def selected_addresses(self):
         selected = self.address_tree.selection()
         if not selected:
-            raise ValueError("请先在扫描结果中点击一个地址。")
-        return int(selected[0], 16)
+            raise ValueError("请先在扫描结果中选择一个或多个地址。")
+        return [int(row_id, 16) for row_id in selected]
 
     def on_process_select(self, _event=None):
         if not self.process_tree.selection():
@@ -487,7 +487,7 @@ class MemoryEditorApp:
                     self.scan_progress["value"] = 1000
                     suffix = f"；仅显示前 {displayed} 个" if found > displayed else ""
                     self.scan_summary_var.set(f"扫描完成：发现 {found} 个非零 Int32{suffix}")
-                    self.status_var.set("扫描完成。点击表格中的地址后即可修改或一键清零。")
+                    self.status_var.set("扫描完成。点击或用 Ctrl/Shift 多选地址后即可批量修改或清零。")
                 elif event_type == "error":
                     self.scan_summary_var.set("扫描失败")
                     self.show_error(data[0])
@@ -499,30 +499,79 @@ class MemoryEditorApp:
         if not self.address_tree.selection():
             return
         try:
-            address = self.selected_address()
-            value = self.address_tree.item(self.address_tree.selection()[0], "values")[1]
-            self.value_var.set(str(value))
-            self.selected_var.set(f"选中地址：0x{address:X}")
-            self.result_var.set(f"已自动选择 0x{address:X}，可直接修改或清零。")
+            addresses = self.selected_addresses()
+            values = {
+                self.address_tree.item(f"{address:X}", "values")[1]
+                for address in addresses
+            }
+            if len(values) == 1:
+                self.value_var.set(str(values.pop()))
+            else:
+                self.value_var.set("")
+            if len(addresses) == 1:
+                self.selected_var.set(f"选中地址：0x{addresses[0]:X}")
+                self.result_var.set(f"已选择 0x{addresses[0]:X}，可直接修改或清零。")
+            else:
+                self.selected_var.set(f"已选择 {len(addresses)} 个地址（批量模式）")
+                self.result_var.set(
+                    f"批量模式：输入一个新数值即可统一写入 {len(addresses)} 个地址，或将它们全部清零。"
+                )
         except (OSError, ValueError) as error:
             self.show_error(error)
 
-    def show_result(self, pid, address, value, raw):
+    def update_address_row(self, address, value, raw):
         byte_text = " ".join(f"{byte:02X}" for byte in raw)
-        self.result_var.set(f"PID {pid}    地址 0x{address:X}    Int32 {value}    字节 {byte_text}")
         row_id = f"{address:X}"
         if self.address_tree.exists(row_id):
             self.address_tree.item(row_id, values=(f"0x{address:X}", value, byte_text))
-        self.value_var.set(str(value))
+        return byte_text
+
+    def batch_update(self, new_value=None):
+        pid = self.selected_pid()
+        addresses = self.selected_addresses()
+        successes = []
+        failures = []
+        for address in addresses:
+            try:
+                if new_value is not None:
+                    self.memory.write_int32(pid, address, new_value)
+                raw = self.memory.read(pid, address, 4)
+                actual = struct.unpack("<i", raw)[0]
+                byte_text = self.update_address_row(address, actual, raw)
+                successes.append((address, actual, byte_text))
+            except (OSError, ValueError) as error:
+                failures.append(f"0x{address:X}：{error}")
+        return pid, addresses, successes, failures
+
+    def report_batch(self, operation, pid, addresses, successes, failures):
+        self.status_var.set(
+            f"{operation}完成：成功 {len(successes)}，失败 {len(failures)}，总计 {len(addresses)}。"
+        )
+        if successes:
+            address, value, byte_text = successes[-1]
+            self.result_var.set(
+                f"{operation}：PID {pid}，成功 {len(successes)}/{len(addresses)}；"
+                f"最后地址 0x{address:X}，Int32 {value}，字节 {byte_text}。"
+            )
+        else:
+            self.result_var.set(f"{operation}：没有地址操作成功。")
+        if failures:
+            preview = "\n".join(failures[:5])
+            remaining = len(failures) - 5
+            if remaining > 0:
+                preview += f"\n另有 {remaining} 个失败地址。"
+            messagebox.showwarning(
+                "批量操作部分失败",
+                f"成功 {len(successes)} 个，失败 {len(failures)} 个。\n\n{preview}",
+            )
 
     def read_selected(self):
         try:
-            pid = self.selected_pid()
-            address = self.selected_address()
-            raw = self.memory.read(pid, address, 4)
-            value = struct.unpack("<i", raw)[0]
-            self.show_result(pid, address, value, raw)
-            self.status_var.set("选中地址的值已刷新。")
+            result = self.batch_update()
+            self.report_batch("批量刷新", *result)
+            _pid, addresses, successes, _failures = result
+            if len(addresses) == 1 and successes:
+                self.value_var.set(str(successes[0][1]))
         except (OSError, ValueError) as error:
             self.show_error(error)
 
@@ -530,23 +579,20 @@ class MemoryEditorApp:
 
     def write_selected(self):
         try:
-            pid = self.selected_pid()
-            address = self.selected_address()
             try:
                 value = int(self.value_var.get().strip(), 0)
             except ValueError as error:
                 raise ValueError("请输入十进制整数，或带 0x 前缀的十六进制 Int32。") from error
-            self.memory.write_int32(pid, address, value)
-            raw = self.memory.read(pid, address, 4)
-            actual = struct.unpack("<i", raw)[0]
-            self.show_result(pid, address, actual, raw)
-            self.status_var.set(f"写入成功：PID {pid} 的 0x{address:X} 已变为 {actual}。")
+            if not -(2**31) <= value < 2**31:
+                raise ValueError("数值必须位于 Int32 范围内。")
+            result = self.batch_update(value)
+            self.report_batch(f"批量写入 {value}", *result)
         except (OSError, ValueError) as error:
             self.show_error(error)
 
     def zero_selected(self):
         try:
-            self.selected_address()
+            self.selected_addresses()
         except ValueError as error:
             self.show_error(error)
             return
