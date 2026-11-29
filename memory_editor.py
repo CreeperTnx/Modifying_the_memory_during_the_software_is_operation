@@ -8,6 +8,11 @@ import tkinter as tk
 from dataclasses import dataclass
 from tkinter import messagebox, ttk
 
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
 
 class IOVec(ctypes.Structure):
     _fields_ = [("iov_base", ctypes.c_void_p), ("iov_len", ctypes.c_size_t)]
@@ -30,10 +35,48 @@ class MemoryMapping:
         return self.end - self.start
 
 
-class ProcessMemory:
+class MemoryBackend:
+    platform_name = "未知平台"
+
+    def list_mappings(self, pid):
+        raise NotImplementedError
+
+    def _read_direct(self, pid, address, size):
+        raise NotImplementedError
+
+    def _write_direct(self, pid, address, data):
+        raise NotImplementedError
+
+    def _validate_range(self, pid, address, size, write=False):
+        if address <= 0 or size <= 0:
+            raise ValueError("地址和长度必须大于零。")
+        for mapping in self.list_mappings(pid):
+            if "r" not in mapping.permissions:
+                continue
+            if mapping.start <= address and address + size <= mapping.end:
+                if write and "w" not in mapping.permissions:
+                    raise PermissionError("目标内存映射不可写，请选择具有 w 权限的映射。")
+                return
+        raise ValueError("地址不在目标进程的有效可读映射中，或访问范围跨越了映射边界。")
+
+    def read_from_mapping(self, pid, mapping, offset, size):
+        if offset < 0 or size <= 0 or offset + size > mapping.size:
+            raise ValueError("映射内读取范围无效。")
+        return self._read_direct(pid, mapping.start + offset, size)
+
+    def read(self, pid, address, size=4):
+        self._validate_range(pid, address, size)
+        return self._read_direct(pid, address, size)
+
+    def write(self, pid, address, data):
+        self._validate_range(pid, address, len(data), write=True)
+        self._write_direct(pid, address, data)
+
+
+class LinuxMemoryBackend(MemoryBackend):
+    platform_name = "Linux"
+
     def __init__(self):
-        if not sys.platform.startswith("linux"):
-            raise RuntimeError("当前后端仅支持 Linux。")
         self.libc = ctypes.CDLL(None, use_errno=True)
         signature = [
             ctypes.c_int,
@@ -48,29 +91,7 @@ class ProcessMemory:
         self.libc.process_vm_writev.argtypes = signature
         self.libc.process_vm_writev.restype = ctypes.c_ssize_t
 
-    @staticmethod
-    def list_processes():
-        processes = []
-        for entry in os.scandir("/proc"):
-            if not entry.name.isdigit():
-                continue
-            pid = int(entry.name)
-            if pid == os.getpid():
-                continue
-            try:
-                if os.stat(entry.path).st_uid != os.getuid():
-                    continue
-                with open(f"/proc/{pid}/comm", encoding="utf-8") as file:
-                    name = file.read().strip()
-                with open(f"/proc/{pid}/cmdline", "rb") as file:
-                    command = " ".join(file.read().replace(b"\0", b" ").decode(errors="replace").split())
-                processes.append((pid, name, command or f"[{name}]"))
-            except (FileNotFoundError, PermissionError, ProcessLookupError):
-                continue
-        return sorted(processes)
-
-    @staticmethod
-    def list_mappings(pid):
+    def list_mappings(self, pid):
         mappings = []
         with open(f"/proc/{pid}/maps", encoding="utf-8") as file:
             for line in file:
@@ -87,16 +108,6 @@ class ProcessMemory:
                     )
                 )
         return mappings
-
-    def _validate_range(self, pid, address, size, write=False):
-        if address <= 0 or size <= 0:
-            raise ValueError("地址和长度必须大于零。")
-        for mapping in self.list_mappings(pid):
-            if mapping.start <= address and address + size <= mapping.end:
-                if write and "w" not in mapping.permissions:
-                    raise PermissionError("目标内存映射不可写，请选择具有 w 权限的映射。")
-                return
-        raise ValueError("地址不在目标进程的有效可读映射中，或访问范围跨越了映射边界。")
 
     @staticmethod
     def _raise_system_error(operation, pid):
@@ -119,17 +130,7 @@ class ProcessMemory:
             raise OSError(f"读取不完整：请求 {size} 字节，实际读取 {result} 字节。")
         return buffer.raw[:size]
 
-    def read_from_mapping(self, pid, mapping, offset, size):
-        if offset < 0 or size <= 0 or offset + size > mapping.size:
-            raise ValueError("映射内读取范围无效。")
-        return self._read_direct(pid, mapping.start + offset, size)
-
-    def read(self, pid, address, size=4):
-        self._validate_range(pid, address, size)
-        return self._read_direct(pid, address, size)
-
-    def write(self, pid, address, data):
-        self._validate_range(pid, address, len(data), write=True)
+    def _write_direct(self, pid, address, data):
         buffer = ctypes.create_string_buffer(data, len(data))
         local = IOVec(ctypes.cast(buffer, ctypes.c_void_p), len(data))
         remote = IOVec(ctypes.c_void_p(address), len(data))
@@ -140,6 +141,357 @@ class ProcessMemory:
             self._raise_system_error("写入", pid)
         if result != len(data):
             raise OSError(f"写入不完整：请求 {len(data)} 字节，实际写入 {result} 字节。")
+
+
+class MachVMRegionBasicInfo64(ctypes.Structure):
+    _fields_ = [
+        ("protection", ctypes.c_int),
+        ("max_protection", ctypes.c_int),
+        ("inheritance", ctypes.c_int),
+        ("shared", ctypes.c_uint),
+        ("reserved", ctypes.c_uint),
+        ("offset", ctypes.c_uint64),
+        ("behavior", ctypes.c_int),
+        ("user_wired_count", ctypes.c_ushort),
+    ]
+
+
+class MacMemoryBackend(MemoryBackend):
+    platform_name = "macOS"
+    VM_REGION_BASIC_INFO_64 = 9
+    VM_REGION_BASIC_INFO_COUNT_64 = ctypes.sizeof(MachVMRegionBasicInfo64) // ctypes.sizeof(ctypes.c_int)
+
+    def __init__(self):
+        self.libc = ctypes.CDLL(None)
+        self.libc.mach_task_self.restype = ctypes.c_uint32
+        self.libc.task_for_pid.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        self.libc.task_for_pid.restype = ctypes.c_int
+        self.libc.mach_port_deallocate.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        self.libc.mach_port_deallocate.restype = ctypes.c_int
+        self.libc.mach_vm_read_overwrite.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        self.libc.mach_vm_read_overwrite.restype = ctypes.c_int
+        self.libc.mach_vm_write.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        self.libc.mach_vm_write.restype = ctypes.c_int
+        self.libc.mach_vm_region.argtypes = [
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        self.libc.mach_vm_region.restype = ctypes.c_int
+        self.libc.mach_error_string.argtypes = [ctypes.c_int]
+        self.libc.mach_error_string.restype = ctypes.c_char_p
+
+    def _raise_mach_error(self, operation, pid, result):
+        raw_message = self.libc.mach_error_string(result)
+        detail = raw_message.decode(errors="replace") if raw_message else f"kern_return {result}"
+        if result == 5:
+            detail += "；macOS 拒绝了调试权限，SIP 保护的进程不能访问"
+        raise OSError(result, f"{operation} PID {pid} 失败：{detail}")
+
+    def _open_task(self, pid):
+        task = ctypes.c_uint32()
+        result = self.libc.task_for_pid(
+            self.libc.mach_task_self(), pid, ctypes.byref(task)
+        )
+        if result != 0:
+            self._raise_mach_error("获取任务端口", pid, result)
+        return task.value
+
+    def _close_task(self, task):
+        self.libc.mach_port_deallocate(self.libc.mach_task_self(), task)
+
+    def list_mappings(self, pid):
+        task = self._open_task(pid)
+        mappings = []
+        address = 0
+        try:
+            while True:
+                region_address = ctypes.c_uint64(address)
+                region_size = ctypes.c_uint64()
+                info = MachVMRegionBasicInfo64()
+                info_count = ctypes.c_uint32(self.VM_REGION_BASIC_INFO_COUNT_64)
+                object_name = ctypes.c_uint32()
+                result = self.libc.mach_vm_region(
+                    task,
+                    ctypes.byref(region_address),
+                    ctypes.byref(region_size),
+                    self.VM_REGION_BASIC_INFO_64,
+                    ctypes.byref(info),
+                    ctypes.byref(info_count),
+                    ctypes.byref(object_name),
+                )
+                if result == 1:
+                    break
+                if result != 0:
+                    self._raise_mach_error("枚举内存映射", pid, result)
+                start = region_address.value
+                size = region_size.value
+                if size == 0:
+                    break
+                protection = info.protection
+                permissions = (
+                    ("r" if protection & 1 else "-")
+                    + ("w" if protection & 2 else "-")
+                    + ("x" if protection & 4 else "-")
+                )
+                mappings.append(
+                    MemoryMapping(start, start + size, permissions, "[Mach VM 映射]")
+                )
+                next_address = start + size
+                if next_address <= address:
+                    break
+                address = next_address
+        finally:
+            self._close_task(task)
+        return mappings
+
+    def _read_direct(self, pid, address, size):
+        task = self._open_task(pid)
+        try:
+            buffer = ctypes.create_string_buffer(size)
+            output_size = ctypes.c_uint64()
+            result = self.libc.mach_vm_read_overwrite(
+                task,
+                address,
+                size,
+                ctypes.cast(buffer, ctypes.c_void_p),
+                ctypes.byref(output_size),
+            )
+            if result != 0:
+                self._raise_mach_error("读取", pid, result)
+            if output_size.value != size:
+                raise OSError(f"读取不完整：请求 {size} 字节，实际读取 {output_size.value} 字节。")
+            return buffer.raw[:size]
+        finally:
+            self._close_task(task)
+
+    def _write_direct(self, pid, address, data):
+        if len(data) > 2**32 - 1:
+            raise ValueError("单次写入过大。")
+        task = self._open_task(pid)
+        try:
+            buffer = ctypes.create_string_buffer(data, len(data))
+            result = self.libc.mach_vm_write(
+                task, address, ctypes.cast(buffer, ctypes.c_void_p), len(data)
+            )
+            if result != 0:
+                self._raise_mach_error("写入", pid, result)
+        finally:
+            self._close_task(task)
+
+
+class WindowsMemoryBackend(MemoryBackend):
+    platform_name = "Windows"
+    PROCESS_VM_READ = 0x0010
+    PROCESS_VM_WRITE = 0x0020
+    PROCESS_VM_OPERATION = 0x0008
+    PROCESS_QUERY_INFORMATION = 0x0400
+    MEM_COMMIT = 0x1000
+
+    def __init__(self):
+        from ctypes import wintypes
+
+        class MemoryBasicInformation(ctypes.Structure):
+            _fields_ = [
+                ("BaseAddress", wintypes.LPVOID),
+                ("AllocationBase", wintypes.LPVOID),
+                ("AllocationProtect", wintypes.DWORD),
+                ("RegionSize", ctypes.c_size_t),
+                ("State", wintypes.DWORD),
+                ("Protect", wintypes.DWORD),
+                ("Type", wintypes.DWORD),
+            ]
+
+        self.MemoryBasicInformation = MemoryBasicInformation
+        self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self.kernel32.OpenProcess.restype = wintypes.HANDLE
+        self.kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.kernel32.CloseHandle.restype = wintypes.BOOL
+        self.kernel32.ReadProcessMemory.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        self.kernel32.ReadProcessMemory.restype = wintypes.BOOL
+        self.kernel32.WriteProcessMemory.argtypes = self.kernel32.ReadProcessMemory.argtypes
+        self.kernel32.WriteProcessMemory.restype = wintypes.BOOL
+        self.kernel32.VirtualQueryEx.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            ctypes.POINTER(MemoryBasicInformation),
+            ctypes.c_size_t,
+        ]
+        self.kernel32.VirtualQueryEx.restype = ctypes.c_size_t
+
+    @staticmethod
+    def _raise_windows_error(operation, pid):
+        error_number = ctypes.get_last_error()
+        detail = ctypes.FormatError(error_number).strip()
+        if error_number == 5:
+            detail += "；Windows 拒绝了访问，受保护进程不能以此方式打开"
+        raise OSError(error_number, f"{operation} PID {pid} 失败：{detail}")
+
+    def _open_process(self, pid, access, operation):
+        handle = self.kernel32.OpenProcess(access, False, pid)
+        if not handle:
+            self._raise_windows_error(operation, pid)
+        return handle
+
+    @staticmethod
+    def _permissions(protect):
+        base = protect & 0xFF
+        readable = base in {0x02, 0x04, 0x08, 0x20, 0x40, 0x80}
+        writable = base in {0x04, 0x08, 0x40, 0x80}
+        executable = base in {0x10, 0x20, 0x40, 0x80}
+        return ("r" if readable else "-") + ("w" if writable else "-") + ("x" if executable else "-")
+
+    def list_mappings(self, pid):
+        handle = self._open_process(pid, self.PROCESS_QUERY_INFORMATION, "打开进程")
+        mappings = []
+        address = 0
+        try:
+            while True:
+                info = self.MemoryBasicInformation()
+                result = self.kernel32.VirtualQueryEx(
+                    handle,
+                    ctypes.c_void_p(address),
+                    ctypes.byref(info),
+                    ctypes.sizeof(info),
+                )
+                if result == 0:
+                    if not mappings:
+                        self._raise_windows_error("枚举内存映射", pid)
+                    break
+                start = int(info.BaseAddress or 0)
+                size = int(info.RegionSize)
+                if size == 0:
+                    break
+                if info.State == self.MEM_COMMIT:
+                    region_type = {0x20000: "MEM_MAPPED", 0x40000: "MEM_PRIVATE", 0x1000000: "MEM_IMAGE"}.get(
+                        info.Type, "MEM_UNKNOWN"
+                    )
+                    mappings.append(
+                        MemoryMapping(
+                            start,
+                            start + size,
+                            self._permissions(info.Protect),
+                            f"[Windows {region_type}]",
+                        )
+                    )
+                next_address = start + size
+                if next_address <= address:
+                    break
+                address = next_address
+        finally:
+            self.kernel32.CloseHandle(handle)
+        return mappings
+
+    def _read_direct(self, pid, address, size):
+        handle = self._open_process(
+            pid, self.PROCESS_VM_READ | self.PROCESS_QUERY_INFORMATION, "打开进程"
+        )
+        try:
+            buffer = ctypes.create_string_buffer(size)
+            actual = ctypes.c_size_t()
+            success = self.kernel32.ReadProcessMemory(
+                handle,
+                ctypes.c_void_p(address),
+                ctypes.cast(buffer, ctypes.c_void_p),
+                size,
+                ctypes.byref(actual),
+            )
+            if not success:
+                self._raise_windows_error("读取", pid)
+            if actual.value != size:
+                raise OSError(f"读取不完整：请求 {size} 字节，实际读取 {actual.value} 字节。")
+            return buffer.raw[:size]
+        finally:
+            self.kernel32.CloseHandle(handle)
+
+    def _write_direct(self, pid, address, data):
+        handle = self._open_process(
+            pid, self.PROCESS_VM_WRITE | self.PROCESS_VM_OPERATION | self.PROCESS_QUERY_INFORMATION, "打开进程"
+        )
+        try:
+            buffer = ctypes.create_string_buffer(data, len(data))
+            actual = ctypes.c_size_t()
+            success = self.kernel32.WriteProcessMemory(
+                handle,
+                ctypes.c_void_p(address),
+                ctypes.cast(buffer, ctypes.c_void_p),
+                len(data),
+                ctypes.byref(actual),
+            )
+            if not success:
+                self._raise_windows_error("写入", pid)
+            if actual.value != len(data):
+                raise OSError(f"写入不完整：请求 {len(data)} 字节，实际写入 {actual.value} 字节。")
+        finally:
+            self.kernel32.CloseHandle(handle)
+
+
+class ProcessMemory:
+    def __init__(self):
+        if psutil is None:
+            raise RuntimeError("缺少依赖 psutil，请先运行：python3 -m pip install psutil")
+        if sys.platform.startswith("linux"):
+            self.backend = LinuxMemoryBackend()
+        elif sys.platform == "darwin":
+            self.backend = MacMemoryBackend()
+        elif sys.platform == "win32":
+            self.backend = WindowsMemoryBackend()
+        else:
+            raise RuntimeError("支持 Windows、macOS 和 Linux，当前系统不在支持范围内。")
+        self.platform_name = self.backend.platform_name
+
+    @staticmethod
+    def list_processes():
+        processes = []
+        for process in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                pid = process.info["pid"]
+                if pid <= 0 or pid == os.getpid():
+                    continue
+                name = process.info["name"] or f"PID {pid}"
+                command = " ".join(" ".join(process.info["cmdline"] or []).split())
+                processes.append((pid, name, command or f"[{name}]"))
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        return sorted(processes)
+
+    def list_mappings(self, pid):
+        return [mapping for mapping in self.backend.list_mappings(pid) if "r" in mapping.permissions]
+
+    def read_from_mapping(self, pid, mapping, offset, size):
+        return self.backend.read_from_mapping(pid, mapping, offset, size)
+
+    def read(self, pid, address, size=4):
+        return self.backend.read(pid, address, size)
+
+    def write(self, pid, address, data):
+        self.backend.write(pid, address, data)
 
     def read_int32(self, pid, address):
         return struct.unpack("<i", self.read(pid, address, 4))[0]
@@ -162,7 +514,7 @@ class MemoryEditorApp:
         self.scan_generation = 0
         self.scan_cancel = None
 
-        root.title("Linux 进程内存编辑器")
+        root.title(f"跨平台进程内存编辑器 - {self.memory.platform_name}")
         root.geometry("1100x860")
         root.minsize(960, 760)
         root.configure(bg="#0b1220")
@@ -171,7 +523,7 @@ class MemoryEditorApp:
 
         container = ttk.Frame(root, padding=24)
         container.pack(fill="both", expand=True)
-        ttk.Label(container, text="Linux 进程内存编辑器", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(container, text="跨平台进程内存编辑器", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             container,
             text="选择进程和可写映射后自动扫描；为各地址分别设置目标值，再统一执行批量修改。",
@@ -287,7 +639,9 @@ class MemoryEditorApp:
         ttk.Label(container, textvariable=self.result_var, style="Accent.TLabel", wraplength=1020).pack(
             anchor="w", pady=(16, 6)
         )
-        self.status_var = tk.StringVar(value="请选择目标进程。操作系统仍会执行 ptrace/UID 权限检查。")
+        self.status_var = tk.StringVar(
+            value=f"当前后端：{self.memory.platform_name}。操作系统仍会检查进程调试和访问权限。"
+        )
         ttk.Label(container, textvariable=self.status_var, style="Sub.TLabel", wraplength=1020).pack(anchor="w")
         ttk.Label(
             container,
