@@ -1,7 +1,9 @@
 import ctypes
 import os
+import queue
 import struct
 import sys
+import threading
 import tkinter as tk
 from dataclasses import dataclass
 from tkinter import messagebox, ttk
@@ -22,6 +24,10 @@ class MemoryMapping:
     def label(self):
         location = self.path or "[匿名映射]"
         return f"0x{self.start:X}-0x{self.end:X}  {self.permissions}  {location}"
+
+    @property
+    def size(self):
+        return self.end - self.start
 
 
 class ProcessMemory:
@@ -90,7 +96,7 @@ class ProcessMemory:
                 if write and "w" not in mapping.permissions:
                     raise PermissionError("目标内存映射不可写，请选择具有 w 权限的映射。")
                 return
-        raise ValueError("地址不在目标进程的有效可读映射中，或读取范围跨越了映射边界。")
+        raise ValueError("地址不在目标进程的有效可读映射中，或访问范围跨越了映射边界。")
 
     @staticmethod
     def _raise_system_error(operation, pid):
@@ -100,8 +106,7 @@ class ProcessMemory:
             detail += "；系统拒绝了进程内存访问，请确认目标属于你且调试权限允许此操作"
         raise OSError(error_number, f"{operation} PID {pid} 失败：{detail}")
 
-    def read(self, pid, address, size=4):
-        self._validate_range(pid, address, size)
+    def _read_direct(self, pid, address, size):
         buffer = ctypes.create_string_buffer(size)
         local = IOVec(ctypes.cast(buffer, ctypes.c_void_p), size)
         remote = IOVec(ctypes.c_void_p(address), size)
@@ -113,6 +118,15 @@ class ProcessMemory:
         if result != size:
             raise OSError(f"读取不完整：请求 {size} 字节，实际读取 {result} 字节。")
         return buffer.raw[:size]
+
+    def read_from_mapping(self, pid, mapping, offset, size):
+        if offset < 0 or size <= 0 or offset + size > mapping.size:
+            raise ValueError("映射内读取范围无效。")
+        return self._read_direct(pid, mapping.start + offset, size)
+
+    def read(self, pid, address, size=4):
+        self._validate_range(pid, address, size)
+        return self._read_direct(pid, address, size)
 
     def write(self, pid, address, data):
         self._validate_range(pid, address, len(data), write=True)
@@ -137,28 +151,35 @@ class ProcessMemory:
 
 
 class MemoryEditorApp:
+    SCAN_CHUNK_SIZE = 4 * 1024 * 1024
+    MAX_DISPLAYED_ADDRESSES = 5000
+
     def __init__(self, root):
         self.root = root
         self.memory = ProcessMemory()
         self.mapping_by_label = {}
+        self.scan_events = queue.Queue()
+        self.scan_generation = 0
+        self.scan_cancel = None
 
         root.title("Linux 进程内存编辑器")
-        root.geometry("1020x720")
-        root.minsize(900, 650)
+        root.geometry("1100x860")
+        root.minsize(960, 760)
         root.configure(bg="#0b1220")
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.configure_styles()
 
-        container = ttk.Frame(root, padding=26)
+        container = ttk.Frame(root, padding=24)
         container.pack(fill="both", expand=True)
         ttk.Label(container, text="Linux 进程内存编辑器", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             container,
-            text="选择你有权访问的目标进程和内存映射，再按小端序 Int32 读取或写入 4 字节。",
+            text="选择进程和可写映射后自动扫描；点击扫描结果中的地址即可修改，无需手工输入 PID 或地址。",
             style="Sub.TLabel",
-        ).pack(anchor="w", pady=(5, 18))
+        ).pack(anchor="w", pady=(5, 16))
 
         process_tools = ttk.Frame(container)
-        process_tools.pack(fill="x", pady=(0, 10))
+        process_tools.pack(fill="x", pady=(0, 9))
         ttk.Label(process_tools, text="筛选进程").pack(side="left", padx=(0, 10))
         self.filter_var = tk.StringVar()
         filter_entry = ttk.Entry(process_tools, textvariable=self.filter_var, width=35)
@@ -168,13 +189,13 @@ class MemoryEditorApp:
             side="left", padx=(10, 0)
         )
 
-        tree_frame = ttk.Frame(container)
-        tree_frame.pack(fill="both", expand=True)
+        process_frame = ttk.Frame(container)
+        process_frame.pack(fill="x")
         self.process_tree = ttk.Treeview(
-            tree_frame,
+            process_frame,
             columns=("pid", "command"),
             show="tree headings",
-            height=7,
+            height=4,
             selectmode="browse",
         )
         self.process_tree.heading("#0", text="进程名")
@@ -182,16 +203,16 @@ class MemoryEditorApp:
         self.process_tree.heading("command", text="命令行")
         self.process_tree.column("#0", width=170, anchor="w", stretch=False)
         self.process_tree.column("pid", width=90, anchor="center", stretch=False)
-        self.process_tree.column("command", width=650, anchor="w")
-        scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=self.process_tree.yview)
-        self.process_tree.configure(yscrollcommand=scrollbar.set)
-        self.process_tree.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
+        self.process_tree.column("command", width=720, anchor="w")
+        process_scrollbar = ttk.Scrollbar(process_frame, orient="vertical", command=self.process_tree.yview)
+        self.process_tree.configure(yscrollcommand=process_scrollbar.set)
+        self.process_tree.pack(side="left", fill="x", expand=True)
+        process_scrollbar.pack(side="right", fill="y")
         self.process_tree.bind("<<TreeviewSelect>>", self.on_process_select)
 
-        mapping_tools = ttk.Frame(container, padding=(0, 18, 0, 0))
+        mapping_tools = ttk.Frame(container, padding=(0, 16, 0, 0))
         mapping_tools.pack(fill="x")
-        ttk.Label(mapping_tools, text="内存映射").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        ttk.Label(mapping_tools, text="可写映射").grid(row=0, column=0, sticky="w", padx=(0, 10))
         self.mapping_var = tk.StringVar()
         self.mapping_box = ttk.Combobox(
             mapping_tools,
@@ -201,49 +222,76 @@ class MemoryEditorApp:
         )
         self.mapping_box.grid(row=0, column=1, sticky="ew")
         self.mapping_box.bind("<<ComboboxSelected>>", self.on_mapping_select)
-        self.writable_only_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            mapping_tools,
-            text="仅可写映射",
-            variable=self.writable_only_var,
-            command=self.load_mappings,
-            style="TCheckbutton",
-        ).grid(row=0, column=2, padx=(10, 0))
+        ttk.Button(mapping_tools, text="重新扫描", style="Reset.TButton", command=self.start_scan).grid(
+            row=0, column=2, padx=(10, 0)
+        )
         mapping_tools.columnconfigure(1, weight=1)
 
-        editor = ttk.Frame(container, padding=(0, 18, 0, 0))
+        self.scan_summary_var = tk.StringVar(value="尚未开始扫描")
+        ttk.Label(container, textvariable=self.scan_summary_var, style="Sub.TLabel").pack(
+            anchor="w", pady=(8, 4)
+        )
+        self.scan_progress = ttk.Progressbar(container, mode="determinate", maximum=1000)
+        self.scan_progress.pack(fill="x", pady=(0, 10))
+
+        address_frame = ttk.Frame(container)
+        address_frame.pack(fill="both", expand=True)
+        self.address_tree = ttk.Treeview(
+            address_frame,
+            columns=("address", "value", "bytes"),
+            show="headings",
+            height=5,
+            selectmode="browse",
+        )
+        self.address_tree.heading("address", text="扫描到的地址（点击选择）")
+        self.address_tree.heading("value", text="Int32 当前值")
+        self.address_tree.heading("bytes", text="原始字节（小端序）")
+        self.address_tree.column("address", width=330, anchor="center")
+        self.address_tree.column("value", width=280, anchor="center")
+        self.address_tree.column("bytes", width=280, anchor="center")
+        address_scrollbar = ttk.Scrollbar(address_frame, orient="vertical", command=self.address_tree.yview)
+        self.address_tree.configure(yscrollcommand=address_scrollbar.set)
+        self.address_tree.pack(side="left", fill="both", expand=True)
+        address_scrollbar.pack(side="right", fill="y")
+        self.address_tree.bind("<<TreeviewSelect>>", self.on_address_select)
+
+        self.selected_var = tk.StringVar(value="尚未选择地址")
+        ttk.Label(container, textvariable=self.selected_var, style="Accent.TLabel").pack(
+            anchor="w", pady=(14, 8)
+        )
+
+        editor = ttk.Frame(container)
         editor.pack(fill="x")
-        ttk.Label(editor, text="地址（十六进制）").grid(row=0, column=0, sticky="w", padx=(0, 10))
-        self.address_var = tk.StringVar()
-        address_entry = ttk.Entry(editor, textvariable=self.address_var, font=("Monospace", 12))
-        address_entry.grid(row=0, column=1, sticky="ew")
-        ttk.Button(editor, text="读取 Int32", style="Reset.TButton", command=self.read_selected).grid(
-            row=0, column=2, padx=(10, 0)
+        ttk.Label(editor, text="新数值").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self.value_var = tk.StringVar()
+        value_entry = ttk.Entry(editor, textvariable=self.value_var, font=("Monospace", 12))
+        value_entry.grid(row=0, column=1, sticky="ew")
+        value_entry.bind("<Return>", lambda _event: self.write_selected())
+        ttk.Button(editor, text="修改选中地址", style="Write.TButton", command=self.write_selected).grid(
+            row=0, column=2, padx=(10, 8)
+        )
+        ttk.Button(editor, text="一键清零", style="Zero.TButton", command=self.zero_selected).grid(
+            row=0, column=3, padx=(0, 8)
+        )
+        ttk.Button(editor, text="刷新值", style="Reset.TButton", command=self.refresh_selected).grid(
+            row=0, column=4
         )
         editor.columnconfigure(1, weight=1)
 
-        ttk.Label(editor, text="新数值").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=(12, 0))
-        self.value_var = tk.StringVar()
-        value_entry = ttk.Entry(editor, textvariable=self.value_var, font=("Monospace", 12))
-        value_entry.grid(row=1, column=1, sticky="ew", pady=(12, 0))
-        value_entry.bind("<Return>", lambda _event: self.write_selected())
-        ttk.Button(editor, text="写入 Int32", style="Write.TButton", command=self.write_selected).grid(
-            row=1, column=2, padx=(10, 0), pady=(12, 0)
-        )
-
-        self.result_var = tk.StringVar(value="尚未读取")
-        ttk.Label(container, textvariable=self.result_var, style="Accent.TLabel", wraplength=940).pack(
-            anchor="w", pady=(20, 8)
+        self.result_var = tk.StringVar(value="扫描仅列出非零 Int32；表格最多显示前 5000 个结果。")
+        ttk.Label(container, textvariable=self.result_var, style="Accent.TLabel", wraplength=1020).pack(
+            anchor="w", pady=(16, 6)
         )
         self.status_var = tk.StringVar(value="请选择目标进程。操作系统仍会执行 ptrace/UID 权限检查。")
-        ttk.Label(container, textvariable=self.status_var, style="Sub.TLabel", wraplength=940).pack(anchor="w")
+        ttk.Label(container, textvariable=self.status_var, style="Sub.TLabel", wraplength=1020).pack(anchor="w")
         ttk.Label(
             container,
-            text="警告：写入错误地址或数值可能导致目标进程崩溃；请只修改你拥有并获准调试的进程。",
+            text="一键清零只把选中地址的 4 字节设为零，不会清空整个映射。错误写入仍可能使目标进程崩溃。",
             style="Sub.TLabel",
-        ).pack(anchor="w", pady=(8, 0))
+        ).pack(anchor="w", pady=(6, 0))
 
         self.refresh_processes()
+        self.root.after(100, self.process_scan_events)
 
     @staticmethod
     def configure_styles():
@@ -251,7 +299,6 @@ class MemoryEditorApp:
         style.theme_use("clam")
         style.configure("TFrame", background="#0b1220")
         style.configure("TLabel", background="#0b1220", foreground="#d9e6f5", font=("Sans", 11))
-        style.configure("TCheckbutton", background="#0b1220", foreground="#a9bad0")
         style.configure("Title.TLabel", font=("Sans", 24, "bold"), foreground="#f3f7fb")
         style.configure("Sub.TLabel", foreground="#8296b1", font=("Sans", 10))
         style.configure("Accent.TLabel", foreground="#63e6be", font=("Monospace", 11, "bold"))
@@ -298,8 +345,11 @@ class MemoryEditorApp:
         style.configure("TButton", font=("Sans", 10, "bold"), padding=10, borderwidth=0)
         style.configure("Write.TButton", background="#63e6be", foreground="#06251f")
         style.map("Write.TButton", background=[("active", "#8cebd0")])
+        style.configure("Zero.TButton", background="#e5b567", foreground="#2c1b03")
+        style.map("Zero.TButton", background=[("active", "#f1ca86")])
         style.configure("Reset.TButton", background="#223750", foreground="#d9e6f5")
         style.map("Reset.TButton", background=[("active", "#304b69")])
+        style.configure("TProgressbar", background="#63e6be", troughcolor="#111e31", bordercolor="#111e31")
 
     def refresh_processes(self):
         selected = self.process_tree.selection()
@@ -321,13 +371,10 @@ class MemoryEditorApp:
         return int(selected[0])
 
     def selected_address(self):
-        try:
-            address = int(self.address_var.get().strip(), 0)
-        except ValueError as error:
-            raise ValueError("请输入有效地址，例如 0x7F2A1000。") from error
-        if address <= 0:
-            raise ValueError("地址必须大于零。")
-        return address
+        selected = self.address_tree.selection()
+        if not selected:
+            raise ValueError("请先在扫描结果中点击一个地址。")
+        return int(selected[0], 16)
 
     def on_process_select(self, _event=None):
         if not self.process_tree.selection():
@@ -335,8 +382,8 @@ class MemoryEditorApp:
         try:
             pid = self.selected_pid()
             self.load_mappings()
-            self.result_var.set("尚未读取")
-            self.status_var.set(f"已选择 PID {pid}；请选择映射并确认目标地址。")
+            self.result_var.set("扫描仅列出非零 Int32；点击结果行即可选择地址。")
+            self.status_var.set(f"已选择 PID {pid}；正在自动扫描第一个可写映射。")
         except (OSError, ValueError) as error:
             self.show_error(error)
 
@@ -346,12 +393,7 @@ class MemoryEditorApp:
         except ValueError:
             return
         try:
-            writable_only = self.writable_only_var.get()
-            mappings = [
-                mapping
-                for mapping in self.memory.list_mappings(pid)
-                if not writable_only or "w" in mapping.permissions
-            ]
+            mappings = [mapping for mapping in self.memory.list_mappings(pid) if "w" in mapping.permissions]
             self.mapping_by_label = {mapping.label: mapping for mapping in mappings}
             labels = list(self.mapping_by_label)
             self.mapping_box.configure(values=labels)
@@ -360,20 +402,118 @@ class MemoryEditorApp:
                 self.mapping_box.current(0)
                 self.on_mapping_select()
             else:
-                self.address_var.set("")
+                self.start_scan()
         except (OSError, ValueError) as error:
             self.show_error(error)
 
     def on_mapping_select(self, _event=None):
+        self.start_scan()
+
+    def start_scan(self):
+        self.scan_generation += 1
+        generation = self.scan_generation
+        if self.scan_cancel:
+            self.scan_cancel.set()
+        self.scan_cancel = threading.Event()
+        cancel = self.scan_cancel
+
+        self.address_tree.delete(*self.address_tree.get_children())
+        self.value_var.set("")
+        self.selected_var.set("尚未选择地址")
+        self.scan_progress["value"] = 0
         mapping = self.mapping_by_label.get(self.mapping_var.get())
-        if mapping:
-            self.address_var.set(f"0x{mapping.start:X}")
+        if not mapping:
+            self.scan_summary_var.set("没有可扫描的可写映射")
+            return
+        try:
+            pid = self.selected_pid()
+        except ValueError:
+            return
+
+        self.scan_summary_var.set(f"准备扫描 0x{mapping.start:X}-0x{mapping.end:X}（{mapping.size} 字节）")
+
+        def worker():
+            found = 0
+            displayed = 0
+            scanned = 0
+            try:
+                for offset in range(0, mapping.size, self.SCAN_CHUNK_SIZE):
+                    if cancel.is_set():
+                        return
+                    size = min(self.SCAN_CHUNK_SIZE, mapping.size - offset)
+                    raw = self.memory.read_from_mapping(pid, mapping, offset, size)
+                    scanned += len(raw)
+                    rows = []
+                    for index in range(0, len(raw) - 3, 4):
+                        value = struct.unpack_from("<i", raw, index)[0]
+                        if value == 0:
+                            continue
+                        found += 1
+                        if displayed < self.MAX_DISPLAYED_ADDRESSES:
+                            address = mapping.start + offset + index
+                            byte_text = " ".join(f"{byte:02X}" for byte in raw[index:index + 4])
+                            rows.append((address, value, byte_text))
+                            displayed += 1
+                    if rows:
+                        self.scan_events.put((generation, "rows", rows))
+                    self.scan_events.put((generation, "progress", scanned, mapping.size, found))
+                self.scan_events.put((generation, "done", found, displayed))
+            except (OSError, ValueError) as error:
+                self.scan_events.put((generation, "error", str(error)))
+
+        threading.Thread(target=worker, name=f"memory-scan-{pid}", daemon=True).start()
+
+    def process_scan_events(self):
+        try:
+            while True:
+                generation, event_type, *data = self.scan_events.get_nowait()
+                if generation != self.scan_generation:
+                    continue
+                if event_type == "rows":
+                    for address, value, byte_text in data[0]:
+                        row_id = f"{address:X}"
+                        if not self.address_tree.exists(row_id):
+                            self.address_tree.insert(
+                                "", "end", iid=row_id, values=(f"0x{address:X}", value, byte_text)
+                            )
+                elif event_type == "progress":
+                    scanned, total, found = data
+                    self.scan_progress["value"] = scanned / total * 1000
+                    self.scan_summary_var.set(
+                        f"已扫描 {scanned / 1048576:.1f}/{total / 1048576:.1f} MiB，发现 {found} 个非零 Int32"
+                    )
+                elif event_type == "done":
+                    found, displayed = data
+                    self.scan_progress["value"] = 1000
+                    suffix = f"；仅显示前 {displayed} 个" if found > displayed else ""
+                    self.scan_summary_var.set(f"扫描完成：发现 {found} 个非零 Int32{suffix}")
+                    self.status_var.set("扫描完成。点击表格中的地址后即可修改或一键清零。")
+                elif event_type == "error":
+                    self.scan_summary_var.set("扫描失败")
+                    self.show_error(data[0])
+        except queue.Empty:
+            pass
+        self.root.after(100, self.process_scan_events)
+
+    def on_address_select(self, _event=None):
+        if not self.address_tree.selection():
+            return
+        try:
+            address = self.selected_address()
+            value = self.address_tree.item(self.address_tree.selection()[0], "values")[1]
+            self.value_var.set(str(value))
+            self.selected_var.set(f"选中地址：0x{address:X}")
+            self.result_var.set(f"已自动选择 0x{address:X}，可直接修改或清零。")
+        except (OSError, ValueError) as error:
+            self.show_error(error)
 
     def show_result(self, pid, address, value, raw):
         byte_text = " ".join(f"{byte:02X}" for byte in raw)
-        self.result_var.set(
-            f"PID {pid}    地址 0x{address:X}    Int32 {value}    字节 {byte_text}"
-        )
+        self.result_var.set(f"PID {pid}    地址 0x{address:X}    Int32 {value}    字节 {byte_text}")
+        row_id = f"{address:X}"
+        if self.address_tree.exists(row_id):
+            self.address_tree.item(row_id, values=(f"0x{address:X}", value, byte_text))
+        self.value_var.set(str(value))
 
     def read_selected(self):
         try:
@@ -381,11 +521,12 @@ class MemoryEditorApp:
             address = self.selected_address()
             raw = self.memory.read(pid, address, 4)
             value = struct.unpack("<i", raw)[0]
-            self.value_var.set(str(value))
             self.show_result(pid, address, value, raw)
-            self.status_var.set("读取成功。")
+            self.status_var.set("选中地址的值已刷新。")
         except (OSError, ValueError) as error:
             self.show_error(error)
+
+    refresh_selected = read_selected
 
     def write_selected(self):
         try:
@@ -403,9 +544,24 @@ class MemoryEditorApp:
         except (OSError, ValueError) as error:
             self.show_error(error)
 
+    def zero_selected(self):
+        try:
+            self.selected_address()
+        except ValueError as error:
+            self.show_error(error)
+            return
+        self.value_var.set("0")
+        self.write_selected()
+
     @staticmethod
     def show_error(error):
         messagebox.showerror("操作失败", str(error))
+
+    def on_close(self):
+        self.scan_generation += 1
+        if self.scan_cancel:
+            self.scan_cancel.set()
+        self.root.destroy()
 
 
 def main():
